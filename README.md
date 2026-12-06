@@ -171,6 +171,7 @@ export ANTHROPIC_SMALL_FAST_MODEL=person-kimi-k3-1-pro-highspeed-261111
 - [API 与配置](docs/API.md)
 - [部署、账号导入与备份](docs/DEPLOYMENT.md)
 - [接入 Sub2API 与其他反代网关](docs/SUB2API.md)
+- [OpenAI 协议接入验收与生产力评估](docs/OPENAI-ACCEPTANCE.md)
 - [版本说明](CHANGELOG.md)
 - [来源与许可](THIRD_PARTY_NOTICES.md)
 
