@@ -52,6 +52,7 @@ class Metrics:
         self._queue_wait_buckets: dict[float, int] = defaultdict(int)
         self._inflight = 0
         self._account_attempts: dict[str, int] = defaultdict(int)
+        self._provider_requests: dict[tuple[str, str], int] = defaultdict(int)
 
     # -- request lifecycle -------------------------------------------------
     def begin_request(self) -> None:
@@ -97,6 +98,10 @@ class Metrics:
         with self._lock:
             self._account_attempts[account_id] += 1
 
+    def record_provider(self, provider_id: str, status: str) -> None:
+        with self._lock:
+            self._provider_requests[(provider_id, str(status) or "unknown")] += 1
+
     @property
     def inflight(self) -> int:
         with self._lock:
@@ -117,6 +122,7 @@ class Metrics:
             queue_count = self._queue_wait_count
             queue_buckets = dict(self._queue_wait_buckets)
             attempts = dict(self._account_attempts)
+            provider_requests = dict(self._provider_requests)
             inflight = self._inflight
 
         lines += [
@@ -193,6 +199,15 @@ class Metrics:
         ]
         for account_id, value in sorted(attempts.items()):
             lines.append(f'gateway_account_attempts_total{{account="{account_id}"}} {value}')
+
+        lines += [
+            "# HELP gateway_provider_requests_total External provider attempts by status.",
+            "# TYPE gateway_provider_requests_total counter",
+        ]
+        for (provider_id, status), value in sorted(provider_requests.items()):
+            lines.append(
+                f'gateway_provider_requests_total{{provider="{provider_id}",status="{status}"}} {value}'
+            )
 
         states: dict[str, int] = defaultdict(int)
         inflight_by_account = 0

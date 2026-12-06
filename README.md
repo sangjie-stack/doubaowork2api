@@ -10,6 +10,7 @@
 ## 功能
 
 - **协议接入**：Chat Completions、Responses、Anthropic Messages（`/v1/messages`）、流式与非流式返回。
+- **外部 Provider**：可把 Sub2API、one-api、new-api、LiteLLM 等 OpenAI/Anthropic 兼容网关作为额外上游，按模型通配符路由并原样透传 SSE。
 - **模型能力**：文本、图片输入、可见思考、函数工具桥接和结构化 JSON 输出校验。
 - **多轮对话**：完整历史转换、Responses 回放与压缩、账号粘滞和满足条件时的原生会话复用。
 - **账号管理**：扫码、浏览器登录、JSON 批量导入导出；支持搜索、错误码筛选、批量启停和定向测试。
@@ -128,6 +129,32 @@ export ANTHROPIC_SMALL_FAST_MODEL=person-kimi-k3-1-pro-highspeed-261111
 模型 ID 使用官方原始 `model_item_key`，例如 DeepSeek Flash / Pro、豆包 Lite、Kimi、GLM。
 实际目录、倍率、窗口和思考档位以账号当前官方配置为准，不将未知模型静默映射到其他模型。
 
+## 接入 Sub2API 或其他反代
+
+支持两种方向，详细步骤和实测结果见 [Sub2API 接入文档](docs/SUB2API.md)。
+
+**Sub2API 在前，DoubaoWork2API 作为 Anthropic 上游**：不需要改代码。在 Sub2API 中新建 Anthropic API Key 账号，`base_url` 填 `http://127.0.0.1:18789`，`api_key` 填本网关的 Key，再绑定分组即可。适合需要 Sub2API 的用户、额度、计费和审计能力。
+
+**DoubaoWork2API 在前，Sub2API 作为外部 Provider**：在 `data/providers.json` 增加一条记录，未知模型就会转发到 Sub2API：
+
+```json
+{
+  "providers": [
+    {
+      "id": "sub2api",
+      "base_url": "http://127.0.0.1:8081",
+      "api_key": "sk-sub2api-...",
+      "models": ["claude-*"],
+      "model_map": {"claude-*": "claude-sonnet-4-5"},
+      "protocol": "anthropic",
+      "enabled": true
+    }
+  ]
+}
+```
+
+也可以通过管理端 `GET/PUT /admin/providers` 查看和保存，GET 不返回明文密钥。外部 Provider 模型同样受 API Key 模型白名单约束；连续 3 次连接失败或 5xx 会冷却 30 秒。`/v1/responses` 也支持外部 Provider 透传，但需要上游本身实现 Responses 协议。
+
 ## 数据与边界
 
 - 内部账号文件使用 AES-256-GCM 加密，备份时需同时保留 `accounts/.account-vault.key`。导出的迁移 JSON 含可读凭证。
@@ -143,6 +170,7 @@ export ANTHROPIC_SMALL_FAST_MODEL=person-kimi-k3-1-pro-highspeed-261111
 
 - [API 与配置](docs/API.md)
 - [部署、账号导入与备份](docs/DEPLOYMENT.md)
+- [接入 Sub2API 与其他反代网关](docs/SUB2API.md)
 - [版本说明](CHANGELOG.md)
 - [来源与许可](THIRD_PARTY_NOTICES.md)
 

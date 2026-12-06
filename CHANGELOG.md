@@ -1,5 +1,30 @@
 # 版本说明
 
+## 未发布 · 外部 Provider 接入
+
+新增可选的外部 Provider 层，并完成 Sub2API 双向联调。
+
+### 外部 Provider
+
+- 新增 `doubao_work2api/providers.py`：读取 `data/providers.json`，支持 `openai`、`anthropic`、`responses`、`auto` 协议、模型通配符、模型映射、`api_key` / `api_key_env`、额外请求头、超时与 30 秒失败冷却。
+- `/v1/chat/completions`、`/v1/messages`、`/v1/messages/count_tokens`、`/v1/responses` 在模型不属于豆包目录时转发到匹配的外部 Provider，SSE 原样透传。
+- `/v1/models` 合并外部 Provider 的精确模型名；`/admin/providers` 支持查看和保存配置，GET 脱敏。
+- 外部 Provider 转发同样执行 API Key 模型白名单、Key 并发/额度预留和请求日志。
+- 新增 `gateway_provider_requests_total{provider,status}` 指标。
+
+### 兼容性
+
+- Sub2API 作为前置网关、DoubaoWork2API 作为 Anthropic 上游：`/v1/messages` 非流式/流式、`/v1/chat/completions`、`count_tokens` 均已实测通过，无需修改代码。
+- DoubaoWork2API 作为前置网关、Sub2API 作为外部 Provider：Anthropic 与 OpenAI 两条转发路径均已实测通过。
+- 文档见 `docs/SUB2API.md`。
+
+### 已知限制
+
+- `/v1/responses` 已接入外部 Provider 透传，但本次未用 Sub2API 实测；测试账号为 Anthropic 平台，Responses 路由需要对应平台账号。
+- `/v1/models` 不展开通配符模型名。
+- 外部 Provider 流式 usage 未解析，限流按请求体估算。
+- Sub2API 聚合可能产生 `U+200B` 零宽字符，客户端需按需过滤。
+
 ## v1.1.0 · 2026-12-06
 
 面向生产环境的稳定性与可观测性升级，并新增 Anthropic Messages 兼容层，可直接接入 Claude Code 类客户端。

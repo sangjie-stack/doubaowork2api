@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -32,6 +33,7 @@ from .models import ChatCompletionRequest, ChatMessage, ModelCard, ModelList
 from .security import SecurityStore
 from .service import ChatService
 from .protocol import validate_request, chunk_payload, sse_data
+from .providers import ProviderRegistry, provider_headers
 from .transport import DirectTransport
 from .benefits import BenefitsService
 from .live_catalog import LiveCatalog
@@ -41,6 +43,7 @@ from .sse import keepalive
 from .response_store import ResponseStore, response_owner
 from .routing import RoutingPolicy
 from .browser_login import BrowserLogin
+from .vault import AccountVault
 from .anthropic import (
     AnthropicBadRequest,
     adapt_model,
@@ -98,6 +101,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cooldown_seconds=runtime["cooldown_seconds"],
         account_max_concurrent=runtime["account_max_concurrent"],
     )
+    providers = ProviderRegistry(
+        settings.data_dir / "providers.json",
+        vault=AccountVault(settings.data_dir),
+    )
     pool = AccountPool(
         settings.accounts_dir,
         cooldown_seconds=settings.cooldown_seconds,
@@ -148,6 +155,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="doubaowork2api", version=__version__, lifespan=lifespan)
     app.state.settings = settings
     app.state.security = security
+    app.state.providers = providers
     app.state.pool = pool
     app.state.service = service
     app.state.request_log = request_log
@@ -323,16 +331,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/v1/models")
     async def models(key: dict = Depends(require_api)) -> ModelList:
         allowed = {normalize_model(model) for model in key["models"]}
-        return ModelList(data=[
-            ModelCard(
+        cards: dict[str, ModelCard] = {}
+        for item in catalog.models:
+            if allowed and item.id not in allowed:
+                continue
+            cards[item.id] = ModelCard(
                 id=item.id, owned_by="doubao-work",
                 context_window=item.context_window,
                 reasoning_efforts=list(item.reasoning_levels),
                 default_reasoning_effort=item.default_reasoning_effort,
                 image_input=item.image_input,
             )
-            for item in catalog.models if not allowed or item.id in allowed
-        ])
+        for model, owner in providers.model_cards():
+            if allowed and normalize_model(model) not in allowed:
+                continue
+            cards.setdefault(model, ModelCard(id=model, owned_by=owner))
+        return ModelList(data=list(cards.values()))
 
     def prepare_chat(payload: ChatCompletionRequest, key: dict) -> ChatCompletionRequest:
         if "model" not in payload.model_fields_set:
@@ -380,9 +394,131 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         return release, record
 
+    def external_token_estimate(payload: Any) -> int:
+        if isinstance(payload, ChatCompletionRequest):
+            return estimate_request_tokens(payload)
+        try:
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        except (TypeError, ValueError):
+            return 0
+        return max(1, len(raw) // 3)
+
+    async def proxy_provider(
+        provider,
+        protocol: str,
+        path: str,
+        payload: dict[str, Any],
+        request: Request,
+        key: dict,
+    ):
+        """Forward one request to an external OpenAI/Anthropic-compatible gateway."""
+        public_model = str(payload.get("model") or "")
+        allowed = {normalize_model(model) for model in key["models"]}
+        if allowed and normalize_model(public_model) not in allowed:
+            raise HTTPException(403, "此 API Key 无权调用该模型。")
+        stream = bool(payload.get("stream"))
+        upstream_payload = dict(payload)
+        upstream_payload["model"] = provider.resolve_model(public_model)
+        incoming = {name.lower(): value for name, value in request.headers.items()}
+        headers = provider_headers(provider, protocol=protocol, incoming=incoming, stream=stream)
+        entry = request_log.start(
+            model=public_model,
+            stream=stream,
+            meta={"key_id": key["id"], "provider": provider.id},
+        )
+        request_log.account(entry, f"provider:{provider.id}")
+        estimated = external_token_estimate(payload)
+        release, record = await reserve_key(key, estimated)
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=10.0, read=provider.timeout, write=30.0, pool=10.0),
+            follow_redirects=False,
+        )
+        upstream_request = client.build_request(
+            "POST",
+            provider.endpoint(path),
+            json=upstream_payload,
+            headers=headers,
+        )
+        try:
+            response = await client.send(upstream_request, stream=True)
+        except httpx.HTTPError as exc:
+            provider.record_failure()
+            metrics.record_provider(provider.id, "connect_error")
+            request_log.failure(entry, str(exc))
+            await client.aclose()
+            await release()
+            error = GatewayError(
+                f"外部上游 {provider.id} 连接失败：{exc}",
+                code="provider_unavailable",
+            )
+            error.status_code = 502
+            raise error from None
+
+        response_headers = {
+            "X-Gateway-Provider": provider.id,
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
+        if response.status_code >= 400:
+            body = await response.aread()
+            await response.aclose()
+            await client.aclose()
+            await release()
+            if response.status_code >= 500:
+                provider.record_failure()
+            else:
+                provider.record_success()
+            metrics.record_provider(provider.id, str(response.status_code))
+            request_log.failure(entry, f"HTTP {response.status_code}")
+            return Response(
+                content=body,
+                status_code=response.status_code,
+                media_type=response.headers.get("content-type", "application/json"),
+                headers=response_headers,
+            )
+
+        provider.record_success()
+        metrics.record_provider(provider.id, str(response.status_code))
+        if stream:
+            async def chunks():
+                try:
+                    async for chunk in response.aiter_raw():
+                        yield chunk
+                finally:
+                    await response.aclose()
+                    await client.aclose()
+                    try:
+                        record(estimated)
+                    finally:
+                        request_log.success(entry)
+                        await release()
+            return StreamingResponse(
+                chunks(),
+                media_type=response.headers.get("content-type", "text/event-stream"),
+                headers=response_headers,
+            )
+
+        body = await response.aread()
+        media_type = response.headers.get("content-type", "application/json")
+        await response.aclose()
+        await client.aclose()
+        try:
+            record(estimated)
+            request_log.success(entry)
+        finally:
+            await release()
+        return Response(content=body, status_code=response.status_code, media_type=media_type, headers=response_headers)
+
     @app.post("/v1/chat/completions")
     async def chat_completions(payload: ChatCompletionRequest, request: Request, key: dict = Depends(require_api)):
         payload._conversation_hint = request.headers.get('x-conversation-id', '')[:512]
+        if catalog.find(payload.normalized_model) is None:
+            provider = providers.match(payload.model, "openai")
+            if provider is not None:
+                return await proxy_provider(
+                    provider, "openai", "/v1/chat/completions",
+                    payload.model_dump(exclude_none=True), request, key,
+                )
         payload = prepare_chat(payload, key)
         estimated_tokens = estimate_request_tokens(payload)
         release, record = await reserve_key(key, estimated_tokens)
@@ -433,7 +569,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return prepare_chat(chat, key)
 
     @app.post("/v1/messages")
-    async def anthropic_messages(payload: dict[str, Any], key: dict = Depends(require_api)):
+    async def anthropic_messages(payload: dict[str, Any], request: Request, key: dict = Depends(require_api)):
+        raw_model = str(payload.get("model") or "")
+        if catalog.find(normalize_model(raw_model)) is None:
+            provider = providers.match(raw_model, "anthropic")
+            if provider is not None:
+                return await proxy_provider(provider, "anthropic", "/v1/messages", payload, request, key)
         try:
             chat = prepare_anthropic_chat(payload, key)
         except GatewayError:
@@ -467,7 +608,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # block first so the client waits for the real answer.
             request_id = f"chatcmpl-buffered-{uuid.uuid4().hex[:12]}"
             yield sse_data(chunk_payload(request_id=request_id, model=chat.normalized_model, role="assistant"))
-            yield sse_data(chunk_payload(request_id=request_id, model=chat.normalized_model, content="\u200b"))
+            # Sub2API and other aggregators convert this stream back into a
+            # non-stream response and would expose the zero-width placeholder.
+            # They can opt out with x-doubao-no-placeholder: 1.
+            if request.headers.get("x-doubao-no-placeholder") != "1":
+                yield sse_data(chunk_payload(request_id=request_id, model=chat.normalized_model, content="\u200b"))
             result = await service.complete(chat, **options)
             choice = result["choices"][0]
             message = choice.get("message") or {}
@@ -520,7 +665,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.post("/v1/messages/count_tokens")
-    async def anthropic_count_tokens(payload: dict[str, Any], key: dict = Depends(require_api)):
+    async def anthropic_count_tokens(payload: dict[str, Any], request: Request, key: dict = Depends(require_api)):
+        raw_model = str(payload.get("model") or "")
+        if catalog.find(normalize_model(raw_model)) is None:
+            provider = providers.match(raw_model, "anthropic")
+            if provider is not None:
+                return await proxy_provider(provider, "anthropic", "/v1/messages/count_tokens", payload, request, key)
         try:
             chat = prepare_anthropic_chat(payload, key)
         except GatewayError:
@@ -575,7 +725,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return sealed
 
     @app.post("/v1/responses")
-    async def create_response(payload: dict[str, Any], key: dict = Depends(require_api)):
+    async def create_response(payload: dict[str, Any], request: Request, key: dict = Depends(require_api)):
+        raw_model = str(payload.get("model") or "")
+        if raw_model and catalog.find(normalize_model(raw_model)) is None:
+            provider = providers.match(raw_model, "responses")
+            if provider is not None:
+                return await proxy_provider(provider, "responses", "/v1/responses", payload, request, key)
         wire, chat, owner = response_request(payload, key)
         estimated_tokens = estimate_request_tokens(chat)
         release, record_usage = await reserve_key(key, estimated_tokens)
@@ -775,6 +930,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.settings = current
         return config_document()
 
+    @app.get("/admin/providers", dependencies=[Depends(require_admin)])
+    async def admin_providers():
+        return {"providers": providers.public_list()}
+
+    @app.put("/admin/providers", dependencies=[Depends(require_admin)])
+    async def save_providers(payload: dict[str, Any]):
+        rows = payload.get("providers", []) if isinstance(payload, dict) else payload
+        providers.save(rows)
+        return {"providers": providers.public_list()}
+
     def validate_key_refs(payload):
         if "models" in payload:
             if not isinstance(payload["models"], list):
@@ -782,7 +947,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for model in payload["models"]:
                 if not isinstance(model, str):
                     raise ValueError("模型列表只能包含模型 ID 字符串。")
-                if catalog.find(model) is None:
+                if catalog.find(model) is None and not providers.supports_model(model):
                     raise ValueError('模型不在当前模型目录中。')
             payload["models"] = list(dict.fromkeys(normalize_model(model) for model in payload["models"]))
         if "accounts" in payload:

@@ -223,6 +223,33 @@ JSON 和工具响应先缓冲校验，普通文本实时增量发送。
 `image_url.detail` 可传 `auto / low / high`，目前均采用上游默认处理，不对应精确的
 OpenAI 图片 token 计价。响应 `usage` 中的图片部分仅为固定预算估算。
 
+## 外部 Provider
+
+`data/providers.json` 可选，用于把不属于豆包目录的模型转发到 Sub2API、one-api、new-api、LiteLLM 等兼容网关。文件格式：
+
+```json
+{
+  "providers": [
+    {
+      "id": "sub2api",
+      "base_url": "http://127.0.0.1:8081",
+      "api_key": "sk-sub2api-...",
+      "models": ["claude-*"],
+      "model_map": {"claude-*": "claude-sonnet-4-5"},
+      "protocol": "anthropic",
+      "auth": "x-api-key",
+      "enabled": true
+    }
+  ]
+}
+```
+
+`protocol` 可取 `auto / openai / anthropic / responses`；`auth` 可取 `both / bearer / x-api-key`。也支持 `api_key_env`、`headers` 和 `timeout`。
+
+路由只对**不在豆包模型目录**中的模型生效；请求命中后按 `model_map` 改写模型名并转发。`/v1/chat/completions` 匹配 `openai`/`auto`，`/v1/messages` 与 `/v1/messages/count_tokens` 匹配 `anthropic`/`auto`。Key 的 `models` 白名单在转发前检查，无权限返回 403。连续 3 次连接失败或 5xx 后冷却 30 秒。
+
+管理端 `GET /admin/providers` 返回脱敏配置，`PUT /admin/providers` 保存 `{"providers": [...]}`；GET 结果可直接回写并保留原密钥。`/v1/models` 会合并 Provider 中精确写出的模型名，通配符不展开。详细接法与实测见 [Sub2API 接入文档](SUB2API.md)。
+
 ## 配置
 
 | 环境变量 | 默认值 | 说明 |
