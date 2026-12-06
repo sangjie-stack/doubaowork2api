@@ -1,0 +1,13 @@
+services:
+  doubaowork2api:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18789:18789"
+    environment:
+      DOUBAO_WORK_API_KEY: "${DOUBAO_WORK_API_KEY:-sk-local-change-me}"
+      DOUBAO_WORK_ADMIN_PASSWORD: "${DOUBAO_WORK_ADMIN_PASSWORD:-admin}"
+      DOUBAO_WORK_COOLDOWN_SECONDS: "60"
+    volumes:
+      - ./accounts:/app/accounts
+      - ./data:/app/data
